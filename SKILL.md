@@ -5,414 +5,256 @@ metadata:
   type: reference
 ---
 
-# Updating LaMEM_jll via BinaryBuilder / Yggdrasil
+# Updating a JLL binary via BinaryBuilder / Yggdrasil
 
-Living reference for regenerating the `LaMEM_jll` binary package from the LaMEM C++
-source. Current concrete task: ship **LaMEM_jll 2.2.1** (from LaMEM C++ v2.2.1);
-v3.0.0 deferred. Update the **Progress log** at the bottom as work proceeds.
+A reusable playbook for regenerating a Julia `*_jll` binary package from upstream source,
+using **LaMEM_jll** (built from the LaMEM C++ solver) as the worked example. Version numbers
+below are illustrative (`e.g.`) — substitute the actual current values for your update.
+
+> The mechanics are the same for any MPI-augmented, PETSc-dependent JLL; the LaMEM-specific
+> repo/file names are noted so they're easy to swap.
 
 ---
 
-## CURRENT STATUS (2026-06-20) — ✅ mpiabi ENABLED, CI FULLY GREEN (#30423 = 34/34), MERGEABLE
-- ✅ Recipe edited (version + commit hash), **PR open**: **JuliaPackaging/Yggdrasil#13961**.
-  Fork-secret gate cleared (maintainer @imciner2 rebased `bb621b8`→`335adc4`); CI builds full matrix.
-- ⚠️ The earlier "exclude mpiabi" fix (`b324829`) was **rejected by @boriskaus** (issue #106):
-  they need `mpiabi` to deploy LaMEM on any HPC **without recompiling**. Excluding it is NOT acceptable.
-- ✅ **Re-diagnosed** (earlier "MPI-less mpiabi" guess was wrong): CI resolved against
-  **`PETSc_jll 3.22.0+0` which had 0 mpiabi artifacts** (none existed) → `double_real_Int32`
-  absent → `conf/rules: No such file or directory`. **`PETSc_jll 3.22.1+0` ships 15 mpiabi
-  artifacts built WITH MPI** (`USE_MPI=1`, `libmpif`+`libmpi_abi`, full config tree incl.
-  `double_real_Int32`). Verified via each version's published `Artifacts.toml`.
-- ✅ **FIX part 1** (commit `0653772`): removed the mpiabi exclusion; bumped PETSc compat
-  `~3.22.0`→`~3.22.1`; added `Dependency("mpif_jll"; compat="0.1.5", platforms=…mpiabi)`
-  (augmentation only supplies `MPIABI_jll`=`libmpi_abi`; `libmpif` needs `mpif_jll`).
-  → Build **#30421**: **mpiabi ×9 PASSED**, but the **23 non-mpiabi flavors FAILED**.
-- ✅ **FIX part 2** (commit `f416e77`): bumping PETSc to 3.22.1 ALSO requires bumping LaMEM's
-  MPI compat, because LaMEM + PETSc **co-resolve the same MPI JLL per platform**. PETSc 3.22.1
-  raised its floors (MPICH ≥4.3.0, MPItrampoline ≥5.5.3, OpenMPI ≥5.0.7); LaMEM's old bounds
-  (`MPICH ~4.2.3` = <4.3.0, etc.) contradicted them → non-mpiabi unresolvable → fast failures.
-  Set `MPICH "4.3.0 - 5"`, `MPItrampoline "5.5.3 - 5"`, `OpenMPI "5.0.7 - 5"` (spaced-hyphen;
-  `semver_spec` rejects compact `"4.3.0-5"`). Verified `--meta-json` resolves all 32 platforms.
-- ✅ **FIX part 3** (commit `c3b0ec5`): #30422 left openmpi ×5 + Windows ×1 failing (build-stage).
-  From the job logs: (a) **openmpi** → `petscsys.h: #error ...different Open MPI mpi.h version`:
-  PETSc 3.22.1's openmpi binary was built vs **OpenMPI 4.1.8** (tarball `petscpkg_version.h`
-  `PETSC_PKG_OPENMPI_VERSION_*=4/1/8`); pinned LaMEM OpenMPI to exactly `"4.1.8 - 4.1.8"` (4.1.9
-  exists → `~4.1.8` would wrongly grab it). (b) **Windows** → `ld: cannot find -lscalapack32`;
-  added `Dependency("SCALAPACK32_jll"; compat="2.2.3", platforms=Sys.iswindows)`.
-- ✅ **CI FULLY GREEN — #30423 (head `c3b0ec5`): 34/34, 0 fail.** All 32 platforms incl. mpiabi ×9.
-  PR `MERGEABLE`. Progression: #30421 11/34 → #30422 28/34 → **#30423 34/34**. _(Old green #30297 = excluded 23-set.)_
-- ▶️ NEXT: confirm #30423 fully green → maintainer **review/merge** → `LaMEM_jll 2.2.1` publishes +
-  registers; THEN Step 5 (LaMEM.jl `[compat]`+version bump) **after 2.2.1 registers**.
+## TL;DR workflow
+
+1. Pick the upstream release → its **git commit** (pin the commit, not the tag).
+2. **Pre-flight: map dependency compatibility locally** (see checklist below) *before* editing.
+3. Edit the Yggdrasil recipe `L/<Pkg>/build_tarballs.jl` (version + commit + any compat bumps).
+4. Verify locally with `--meta-json` (resolves the matrix, no compile) and optionally one real
+   single-platform build.
+5. PR to `JuliaPackaging/Yggdrasil`. A maintainer must start CI for a fork PR.
+6. Diagnose any per-platform/per-flavor CI failures (workflow below), push fixes.
+7. On merge → the JLL auto-publishes + registers in General → then bump the high-level wrapper's
+   `[compat]` + version and PR that.
+
+---
 
 ## ⚑ PRE-FLIGHT: check upstream-dependency compatibility BEFORE bumping a version / pushing to CI
-**Lesson from the 2.2.1 bump (3 CI round-trips that meta-json + registry inspection would have
-caught locally): when you change the package version OR a dependency's pinned version, first map
-the dependency's compatibility surface, THEN push.** For LaMEM that means, before editing the
-recipe and opening/pushing CI:
-1. **Read the dep's registry `Compat.toml`** (`…/General/master/jll/P/PETSc_jll/Compat.toml`) for
-   the *target* version's section (e.g. `["3.22.1-3"]`) and confirm every MPI/JLL bound LaMEM also
-   pins (MPICH/OpenMPI/MPItrampoline/MicrosoftMPI) **intersects** — mismatched floors = unresolvable.
-3. **Check the dep ships artifacts for every flavor/triplet you build** — grep its published
-   `Artifacts.toml` for `mpi+<flavor>` (this is what was missing for mpiabi in PETSc 3.22.0).
-3. **For PETSc+OpenMPI, pin the EXACT MPI version the binary was built with**, not just the compat
-   range: read `petscpkg_version.h` (`PETSC_PKG_OPENMPI_VERSION_*`) from the dep's tarball — the
+
+**When you change the package version OR a dependency's pinned version, map the dependency's
+compatibility surface locally first — don't discover incompatibilities through red CI builds.**
+Bumping a heavy dependency (e.g. PETSc) can silently cascade into artifact-coverage, MPI-floor,
+exact-MPI-version, and platform-specific link changes. All are checkable up front:
+
+1. **Read the dependency's registry `Compat.toml`**
+   (`.../JuliaRegistries/General/master/jll/<X>/<Dep>_jll/Compat.toml`) for the **target
+   version's** section (version-range-keyed, e.g. `["3.22.1-3"]`). Confirm every MPI/JLL bound
+   you *also* pin (MPICH / OpenMPI / MPItrampoline / MicrosoftMPI / …) **intersects** the
+   dependency's — mismatched floors = unresolvable.
+2. **Confirm the dependency ships artifacts for every flavor/triplet you build** — grep its
+   published `Artifacts.toml` (`JuliaBinaryWrappers/<Dep>_jll.jl` release `Artifacts.toml`) for
+   `mpi+<flavor>`. A flavor the dependency doesn't ship at the resolved version fails with a
+   missing config tree.
+3. **Pin the EXACT MPI version the dependency's binary was built with** (not just the compat
+   range). For PETSc+OpenMPI, read `include/petscpkg_version.h`
+   (`PETSC_PKG_OPENMPI_VERSION_MAJOR/MINOR/SUBMINOR`) from the dependency's tarball — PETSc's
    `petscsys.h`/`mpi.h` check is strict to the subminor.
-4. **Run `--meta-json` and confirm it resolves** for the full matrix (catches compat-string typos
-   and conflicts without compiling).
-Doing all of this up front turns 3 red CI builds into one green one.
+4. **Run `--meta-json` and confirm the full matrix resolves** (catches compat-string typos and
+   version conflicts without compiling).
+
+Doing all of this up front turns several red CI builds into one green one.
+
+---
 
 ## KEY LEARNINGS (durable)
-- **macOS BinaryBuilder backend: use Docker Desktop, NOT Colima.** Colima's Docker runner
-  (both default QEMU/sshfs and VZ/virtiofs) did not provision BB's compiler wrappers →
-  `/opt/bin/<triplet>` empty → `mpicxx … c++: command not found`. Docker Desktop (BB's
-  officially supported macOS backend) provisions them correctly and builds green.
-- **Host must be x86_64.** BB runs only on x86_64 Linux/macOS; can target aarch64 but not
-  run on it. (So the Intel Mac, not the aarch64 Jetson.)
-- **Fork PRs to Yggdrasil need a maintainer to start CI** (cryptic secret gate). Expected;
-  not a problem with the PR. **Once a maintainer engages (rebase / "allow edits") the
-  pipeline becomes trusted and later fork pushes auto-run CI.**
-- **A green single-platform local build ≠ green PR** — only CI validates all ~50 platforms.
-  Concretely: the local x86_64 `mpi+mpich` build passed, but the full CI matrix exposed an
-  `mpiabi`-only failure the local build never touched.
-- **MPI-augmented recipes build the product once per MPI flavor.** The `mpi` platform tag
-  expands each base triplet into `mpich`/`openmpi`/`mpitrampoline`/`microsoftmpi`/`mpiabi`
-  variants (see "MPI augmentation" below). A failure can be **flavor-specific**, not
-  arch-specific — read the failing job's full triplet (`…-mpi+<flavor>`) to spot the axis.
-- **A flavor's dependency artifact may not exist *at the resolved version* — check the
-  published `Artifacts.toml`, never guess the mechanism.** LaMEM's `mpiabi` jobs failed because
-  CI resolved **`PETSc_jll 3.22.0+0`, which had ZERO mpiabi artifacts** → `double_real_Int32`
-  absent → `make: … conf/rules: No such file or directory`. (The first instinct — "mpiabi is
-  built *without MPI*" — was **wrong**; it simply didn't exist at that version.) The correct fix
-  when a *newer* dep version adds the flavor is to **bump the dep compat to require it**
-  (`~3.22.0`→`~3.22.1`), NOT to filter the flavor out (filtering was rejected by the package
-  owner, who needs mpiabi for recompile-free HPC deploys). Verify coverage by diffing your
-  flavor's triplets against the dep's published `Artifacts.toml`.
-- **Bumping a heavy dependency can force-bump *its* transitive deps that YOU also pin — align
-  them or the build won't resolve.** After pinning `PETSc_jll 3.22.1`, the **non-mpiabi** LaMEM
-  flavors all failed fast (~1m30s, before compiling) because PETSc 3.22.1 raised its MPI floors
-  (`MPICH ≥4.3.0`, `MPItrampoline ≥5.5.3`, `OpenMPI ≥5.0.7` per `…/jll/P/PETSc_jll/Compat.toml`
-  section `["3.22.1-3"]`) while LaMEM still pinned the 3.22.0-era bounds (`MPICH ~4.2.3` etc.).
-  LaMEM and PETSc **co-resolve the same MPI JLL per platform**, so contradictory bounds =
-  unresolvable. Fix: set LaMEM's MPI compat to match PETSc's. ⚠️ `Dependency(...; compat=...)`
-  uses Pkg `semver_spec`, which **rejects the registry's compact `"4.3.0-5"`** — use the
-  spaced-hyphen form `"4.3.0 - 5"` (= `[4.3.0, 6)`).
-- **A dep's MPI *compat range* can be looser than the exact MPI its *binary* was built with —
-  PETSc + OpenMPI need an EXACT pin.** PETSc's `petscsys.h` `#error`s at compile time if the
-  OpenMPI `mpi.h` subminor differs from what PETSc was configured with. PETSc 3.22.1 declared
-  OpenMPI compat as the union `["4.1.8-4", "5.0.7-5"]` but its published binary used **OpenMPI
-  4.1.8** (5.0.7+ didn't exist at build time). A wide bound let the consumer resolve OpenMPI 5.x →
-  `#error "...different Open MPI mpi.h version"`. Fix: read the exact version from the PETSc
-  tarball's `include/petscpkg_version.h` (`PETSC_PKG_OPENMPI_VERSION_MAJOR/MINOR/SUBMINOR`) and
-  pin the consumer to it **exactly** — `"4.1.8 - 4.1.8"` (a plain `"4.1.8"`/`"~4.1.8"` would grab
-  4.1.9, which exists; verify with `Pkg.Versions.semver_spec`). The same strict mpi.h check exists
-  for MPICH/MSMPI.
-- **Static Windows links may need a dep that's transitive elsewhere.** PETSc 3.22.1 links
+
+- **Host must be x86_64.** BinaryBuilder runs only on x86_64 Linux/macOS; it can *target*
+  aarch64 but not *run on* it. (Use an Intel/AMD host, not an ARM one.)
+- **macOS BinaryBuilder backend: use Docker Desktop, NOT Colima.** Colima's Docker runner (both
+  default QEMU/sshfs and VZ/virtiofs) did not bind-mount BB's toolchain (`~/.julia/artifacts` →
+  `/opt`) into the sandbox → base compilers off-PATH → `mpicxx … c++: command not found`. Docker
+  Desktop (BB's supported macOS backend) provisions them correctly.
+- **Fork PRs to Yggdrasil need a maintainer to start CI** (a "cryptic" signed-secret gate). This
+  is expected, not a recipe problem. Once a maintainer engages (rebase / "allow edits from
+  maintainers"), the pipeline becomes trusted and later fork pushes auto-run CI.
+- **A green single-platform local build ≠ green PR.** Only CI validates the full ~50-platform
+  matrix; a local `mpich` build can pass while a different flavor fails in CI.
+- **MPI-augmented recipes build the product once per MPI flavor.** The `mpi` platform tag expands
+  each base triplet into `mpich`/`openmpi`/`mpitrampoline`/`microsoftmpi`/`mpiabi` variants. A
+  failure can be **flavor-specific**, not arch-specific — read the failing job's full triplet
+  (`…-mpi+<flavor>`) to find the axis.
+- **A flavor's dependency artifact may not exist at the *resolved* version — check the published
+  `Artifacts.toml`, never guess the mechanism.** If a flavor's job fails with `make: … conf/rules:
+  No such file or directory`, the dependency (e.g. PETSc) didn't ship that flavor's config tree at
+  the resolved version. The fix when a *newer* dependency version adds the flavor is to **bump the
+  dependency compat to require it**, not to filter the flavor out.
+- **Bumping a heavy dependency can force-bump *its* transitive deps that you also pin — align them
+  or the build won't resolve.** If a dependency raises its MPI floors (e.g. `MPICH ≥4.3.0`) while
+  your recipe still pins the old bounds (`MPICH ~4.2.3` = `<4.3.0`), the two **co-resolve the same
+  MPI JLL per platform** and contradict → fast failure before compiling. Set your MPI compat to
+  match the dependency's. ⚠️ `Dependency(...; compat=...)` uses Pkg `semver_spec`, which **rejects
+  the registry's compact `"4.3.0-5"`** — use the spaced-hyphen form `"4.3.0 - 5"` (= `[4.3.0, 6)`).
+- **A dependency's MPI *compat range* can be looser than the exact MPI its *binary* was built
+  with — PETSc + OpenMPI need an EXACT pin.** PETSc's `petscsys.h` `#error`s at compile time if
+  the OpenMPI `mpi.h` subminor differs from what PETSc was configured with. A wide bound lets the
+  consumer resolve a newer OpenMPI → `#error "...different Open MPI mpi.h version"`. Read the exact
+  version from the dependency tarball's `include/petscpkg_version.h` and pin the consumer to it
+  **exactly** — e.g. `"4.1.8 - 4.1.8"` (a plain `"4.1.8"`/`"~4.1.8"` would grab `4.1.9` if it
+  exists; verify with `Pkg.Versions.semver_spec`). The same strict mpi.h check exists for
+  MPICH/MSMPI.
+- **Static Windows links may need a dep that's transitive elsewhere.** PETSc can link e.g.
   `libscalapack32` *statically* into the consumer's Windows executable → `ld: cannot find
-  -lscalapack32` unless the consumer adds `Dependency("SCALAPACK32_jll"; compat="2.2.3",
+  -lscalapack32` unless the consumer adds `Dependency("SCALAPACK32_jll"; compat="...",
   platforms=filter(Sys.iswindows, platforms))`. On Linux/macOS it's resolved via the shared
   `libpetsc`, so the dep is only needed on Windows.
-- **Build-stage failures need the actual job log — the public Buildkite build `.json` only gives
-  counts.** Grep the log for **`error:`** (the lowercase compiler error), not `Error`/`error`
-  broadly — LaMEM/PETSc emit hundreds of `-Wconversion` warnings that bury the one real
-  `#error`/`ld:` line. Job logs are auth-gated; have the user download them to the project folder.
-- **Mirror the dependency's own per-flavor deps.** PETSc's mpiabi links `libmpif` (from
-  `mpif_jll`); the MPI augmentation only adds `MPIABI_jll` (`libmpi_abi`). A consumer that
+- **Mirror the dependency's own per-flavor deps.** If PETSc's `mpiabi` build links `libmpif` (from
+  `mpif_jll`) and the MPI augmentation only adds `MPIABI_jll` (`libmpi_abi`), a consumer that
   dlopens libpetsc must itself declare
-  `Dependency("mpif_jll"; compat="0.1.5", platforms=filter(p->p["mpi"]=="mpiabi", platforms))`
-  or the dlopen audit fails on missing `libmpif` (deps are NOT transitive in BB).
-- **Tag values are lowercase in code.** `platforms/mpi.jl` writes `"MPIABI"`/`"MPItrampoline"`,
-  but BinaryPlatforms stores tag values lowercased, so filters use `p["mpi"] == "mpiabi"`
-  (matching the rendered triplet `mpi+mpiabi`), never `"MPIABI"` or `"mpi+mpiabi"`.
+  `Dependency("mpif_jll"; compat="...", platforms=filter(p->p["mpi"]=="mpiabi", platforms))`
+  or the dlopen audit fails on the missing `libmpif` (deps are NOT transitive in BB).
+- **Tag values are lowercase in code.** `platforms/mpi.jl` writes `"MPIABI"`/`"MPItrampoline"`, but
+  BinaryPlatforms stores tag values lowercased, so filters use `p["mpi"] == "mpiabi"` (matching the
+  rendered triplet `mpi+mpiabi`), never `"MPIABI"` or `"mpi+mpiabi"`.
+- **Build-stage failures need the actual job log.** Grep the log for **`error:`** (the lowercase
+  compiler error) or `ld:` — the build emits hundreds of `-Wconversion` warnings that bury the one
+  real `#error`/`ld:` line. (See "Inspecting CI without Buildkite auth" below.)
 - **Inspecting CI without Buildkite auth:** the build-level JSON is public
   (`https://buildkite.com/julialang/yggdrasil/builds/<N>.json` → `.statistics` has
   pass/fail/running counts) but **job logs are auth-gated (404)**. GitHub status contexts
   **truncate the flavor** and collide multiple flavor-jobs onto one name, so they can't give
-  flavor-level results — get the per-flavor pass/fail from a rendered Buildkite page (the user's
-  PDF export of the failed-step list).
-- **Rebase ≠ tooling change.** A "please rebase" usually means: replay onto current `master`
-  (to build against current shared infra in `platforms/`, CI config, etc.) and/or trigger a
-  fresh authorized CI run — NOT that the BinaryBuilder *package* changed (that lives in your
-  Julia env, not the repo). After a maintainer force-pushes your PR branch, your **local is
-  stale**: `git fetch origin && git reset --hard origin/<branch>` (verify the SHA) before
-  committing more, or you'll clobber their rebase. A new commit on top then pushes
-  fast-forward (no `--force`).
+  flavor-level results — get the per-flavor pass/fail from a rendered Buildkite page (Save Page As
+  / print-to-PDF of the failed-step list) and download failing job logs locally.
+- **Rebase ≠ tooling change.** A "please rebase" usually means: replay onto current `master` (to
+  build against current shared infra in `platforms/`, CI config, etc.) and/or trigger a fresh
+  authorized CI run — NOT that the BinaryBuilder *package* changed. After a maintainer force-pushes
+  your PR branch, your **local is stale**: `git fetch origin && git reset --hard origin/<branch>`
+  (verify the SHA) before committing more, or you'll clobber their rebase. A new commit on top then
+  pushes fast-forward (no `--force`).
 
 ---
 
-## The four moving parts (do not confuse them)
+## The moving parts (don't confuse them)
 
-| Name | Repo / location | Lang | Role |
-|---|---|---|---|
-| **LaMEM** (solver) | `UniMainzGeo/LaMEM` | C++ | The actual geodynamics solver. Built via `src/Makefile` + `src/Makefile.in` against **PETSc + MPI**. Produces the `LaMEM` executable + `LaMEMLib` shared library. |
-| **LaMEM_C** | root `Project.toml` of `UniMainzGeo/LaMEM` | Julia | Internal **test-harness** package that lives *inside* the C++ repo (its `Project.toml` is the repo root, `name = "LaMEM_C"`, uuid `29b6043d-…`). NOT user-facing, NOT a dependency of LaMEM.jl. A red herring — ignore it for binary updates. |
-| **LaMEM_jll** | `JuliaBinaryWrappers/LaMEM_jll.jl` | Julia (autogenerated) | The **binary wrapper**: ships precompiled `LaMEM`/`LaMEMLib` for every platform. **Never hand-edited** — regenerated by Yggdrasil CI. Currently `2.2.0+0`. |
-| **LaMEM.jl** | `JuliaGeodynamics/LaMEM.jl` | Julia | The **user-facing** high-level wrapper (`v0.4.15`). What people `using LaMEM`. Depends on `LaMEM_jll` (compat `"2.2.0"`). |
+For a JLL update there are typically four layers. For LaMEM:
+
+| Layer | Repo / location | Role |
+|---|---|---|
+| **Upstream source** | `UniMainzGeo/LaMEM` (C++) | The actual solver, built via `src/Makefile` against **PETSc + MPI**. Produces the `LaMEM` executable + `LaMEMLib` shared library. |
+| **In-repo test harness** | root `Project.toml` of the C++ repo (`name = "LaMEM_C"`) | A Julia test package living *inside* the C++ repo. NOT user-facing, NOT a dependency of the high-level wrapper. A red herring — ignore it for binary updates. |
+| **The JLL** | `JuliaBinaryWrappers/LaMEM_jll.jl` | The **binary wrapper**: ships precompiled binaries per platform. **Never hand-edited** — regenerated by Yggdrasil CI. |
+| **High-level wrapper** | `JuliaGeodynamics/LaMEM.jl` | The **user-facing** package (`using LaMEM`). Depends on the JLL via `[compat]`. |
 
 ### Dependency chain (bottom → top)
 ```
-C++ source (UniMainzGeo/LaMEM, src/*.cpp + src/Makefile)
-   └─ built by → build_tarballs.jl (Yggdrasil, L/LaMEM/)   ← the ONLY file we edit
+C++ source (src/*.cpp + src/Makefile)
+   └─ built by → build_tarballs.jl (Yggdrasil, L/LaMEM/)   ← the ONLY file you edit
         └─ produces → LaMEM_jll.jl (JuliaBinaryWrappers)    ← autogenerated, don't touch
              └─ depended on by → LaMEM.jl (JuliaGeodynamics) ← end users
 ```
-**Workflow:** edit the recipe → PR to Yggdrasil → on merge, CI rebuilds all platforms,
-publishes `LaMEM_jll <new ver>`, registers it in the General registry → then bump
-LaMEM.jl's `[compat]`. You do not build or edit `LaMEM_jll.jl` by hand.
+
+You edit the recipe → PR to Yggdrasil → on merge, CI rebuilds all platforms, publishes the JLL,
+registers it in General → then bump the high-level wrapper's `[compat]`. You never build or edit
+`*_jll.jl` by hand.
 
 ---
 
 ## How BinaryBuilder works (mental model)
 
-- `build_tarballs.jl` is a **recipe**: it declares `sources` (a git commit of the C++
-  code), a bash `script` (the build commands), `platforms`, `products` (the expected
-  binaries), and `dependencies` (other JLLs like `PETSc_jll`, MPI).
-- BinaryBuilder runs the script inside a **sealed Linux sandbox** (fixed rootfs + pinned
-  cross-compiler "shards" + only the declared dependency JLLs). Nothing from the host
-  leaks in → builds are reproducible and one host can cross-compile for ~50 platforms.
-- On macOS the sandbox runs via **Docker**. **Host must be x86_64** (Linux or macOS):
-  BinaryBuilder's build env is `x86_64-linux-musl` and runs x86_64 toolchain binaries.
-  It can *target* aarch64 but cannot *run on* an aarch64 host.
+- `build_tarballs.jl` is a **recipe**: it declares `sources` (a git commit of the source), a bash
+  `script` (the build commands), `platforms`, `products` (expected binaries), and `dependencies`
+  (other JLLs like `PETSc_jll`, MPI).
+- BB runs the script inside a **sealed Linux sandbox** (fixed rootfs + pinned cross-compiler
+  "shards" + only the declared dependency JLLs). Nothing from the host leaks in → reproducible,
+  and one host can cross-compile for ~50 platforms.
+- On macOS the sandbox runs via **Docker** (Docker Desktop). **Host must be x86_64.**
 
-### Local test build cheatsheet
-- One platform only (NOT all ~50): `julia build_tarballs.jl --verbose --debug <triplet>`
-  e.g. triplet `x86_64-linux-gnu-libgfortran5-mpi+mpich`.
-- `--deploy=local` drops a test `LaMEM_jll` into `~/.julia/dev/` for validation.
-- Toolchain/rootfs/shards land in `~/.julia/artifacts/` (~15–25 GB working set, downloaded
-  once and reused). Reclaim later with `julia -e 'using Pkg; Pkg.gc()'`.
-- The local sandbox build is a faithful rehearsal of what Yggdrasil CI does per platform —
-  it catches recipe typos, bad commit hashes, source-fetch failures, and broken `make`
-  targets early/privately, but does NOT validate the other platforms (CI does that).
+### Local single-platform build cheatsheet
+```bash
+# throwaway BB environment
+mkdir -p /tmp/bbenv && julia --project=/tmp/bbenv -e 'using Pkg; Pkg.add("BinaryBuilder")'
+# one platform only (NOT all ~50):
+cd Yggdrasil/L/LaMEM
+julia --project=/tmp/bbenv build_tarballs.jl --verbose <triplet>
+#   e.g. triplet:  x86_64-linux-gnu-libgfortran5-mpi+mpich
+```
+- `--deploy=local` drops a test JLL into `~/.julia/dev/` for validation.
+- Toolchain/rootfs/shards land in `~/.julia/artifacts/` (~15–25 GB, downloaded once). Reclaim
+  later with `julia -e 'using Pkg; Pkg.gc()'`.
+- A local build catches recipe typos, bad commit hashes, source-fetch failures, and broken `make`
+  targets early — but does NOT validate the other platforms (CI does that).
 
 ---
 
 ## The recipe (`Yggdrasil/L/LaMEM/build_tarballs.jl`) — key parts
 
-- `version = v"2.2.0"`  → bump per release.
-- `sources = [GitSource("https://github.com/UniMainzGeo/LaMEM", "<commit>")]`
-  — pins a **specific commit**, not the tag. Current: `0f6a5a82f32a3db59871d6e254ae570a3100edad`.
-- `script`: exports `MPITRAMPOLINE_{CC,CXX,FC}`, sets `PETSC_OPT=${libdir}/petsc/double_real_Int32/`,
-  runs `make mode=opt all` then `make mode=opt dylib`, installs `LaMEM${exeext}`,
-  headers, and `LaMEMLib.${dlext}`.
-- `dependencies`: `PETSc_jll` (~3.22.0) + `CompilerSupportLibraries_jll` + MPI (augmented).
-- Dependency compat constants at top: PETSc `~3.22.0`, MPItrampoline `5.5.0`,
-  MPICH `~4.2.3`, MicrosoftMPI `~10.1.4`, OpenMPI `~5.0.5`.
+- `version = v"<X.Y.Z>"`  → bump per release.
+- `sources = [GitSource("https://github.com/UniMainzGeo/LaMEM", "<commit>")]` — pins a **specific
+  commit**, not the tag.
+- `script`: exports `MPITRAMPOLINE_{CC,CXX,FC}`, sets
+  `PETSC_OPT=${libdir}/petsc/double_real_Int32/`, runs `make mode=opt all` then
+  `make mode=opt dylib`, installs `LaMEM${exeext}`, headers, and `LaMEMLib.${dlext}`.
+- `dependencies`: `PETSc_jll` + `CompilerSupportLibraries_jll` + MPI (augmented), plus any
+  per-flavor extras (e.g. `mpif_jll` for mpiabi, `SCALAPACK32_jll` on Windows).
+- Dependency compat constants live at the top of the file (PETSc, MPItrampoline, MPICH,
+  MicrosoftMPI, OpenMPI) — these are what you align in the pre-flight step.
 - `products`: `ExecutableProduct("LaMEM", :LaMEM)`, `LibraryProduct("LaMEMLib", :LaMEMLib)`.
-- Lots of `platforms = filter(...)` lines exclude unsupported MPI×arch combos.
+- Many `platforms = filter(...)` lines exclude unsupported MPI×arch combos.
 - Built with `julia_compat="1.6"`, `preferred_gcc_version = v"9"`.
 
-**Recipe depends on the sibling file `../../platforms/mpi.jl`** → must work inside a full
+**The recipe depends on the sibling file `../../platforms/mpi.jl`** → it must run inside a full
 Yggdrasil checkout, not a sparse `L/LaMEM/`-only one.
 
 ---
 
 ## MPI augmentation & per-flavor build failures
 
-LaMEM is **MPI-augmented**: `platforms/mpi.jl`'s `MPI.augment_platforms(platforms; …)`
-takes each base triplet and expands it into one job **per MPI flavor**, tagging the
-platform with `mpi=<flavor>`. The flavors (and their backing JLLs), from `mpi.jl`:
-`MPICH_jll`→`mpich`, `OpenMPI_jll`→`openmpi`, `MPItrampoline_jll`→`mpitrampoline`,
-`MicrosoftMPI_jll`→`microsoftmpi`, `MPIABI_jll`→`mpiabi`. The flavor shows in the job name
-as the triplet suffix, e.g. `x86_64-linux-gnu-libgfortran5-mpi+mpich`.
+The recipe is **MPI-augmented**: `platforms/mpi.jl`'s `MPI.augment_platforms(platforms; …)` takes
+each base triplet and expands it into one job **per MPI flavor**, tagging the platform with
+`mpi=<flavor>`. Flavors → backing JLLs: `MPICH_jll`→`mpich`, `OpenMPI_jll`→`openmpi`,
+`MPItrampoline_jll`→`mpitrampoline`, `MicrosoftMPI_jll`→`microsoftmpi`, `MPIABI_jll`→`mpiabi`. The
+flavor shows in the job name as the triplet suffix, e.g. `x86_64-linux-gnu-libgfortran5-mpi+mpich`.
 
 - `mpi+<flavor>` = **rendered triplet** (`tag_name` `mpi` `+` value). `p["mpi"]` returns the
   **bare lowercase value** (`"mpich"`). Filters compare the bare value.
-- The recipe **prunes** unsupported `flavor × arch/libc/os` combos with a block of
-  `platforms = filter(p -> !(…), platforms)` lines **after** `augment_platforms`. To drop a
-  whole flavor: `platforms = filter(p -> !(p["mpi"] == "<flavor>"), platforms)`.
-- Leaving the dropped flavor's `Dependency` (e.g. `MPIABI_jll`) in `platform_dependencies`
-  is harmless — it only applies to platforms that are actually built. The recipe filters
-  `platforms`, not `platform_dependencies` (established pattern).
+- Prune unsupported `flavor × arch/libc/os` combos with `platforms = filter(p -> !(…), platforms)`
+  **after** `augment_platforms`. To drop a whole flavor:
+  `platforms = filter(p -> !(p["mpi"] == "<flavor>"), platforms)`.
+- Leaving a dropped flavor's `Dependency` in `platform_dependencies` is harmless — it only applies
+  to platforms actually built. The recipe filters `platforms`, not `platform_dependencies`.
 
-### Diagnosing a CI failure (workflow that worked)
-1. Get the per-job pass/fail list. Buildkite's build page is a JS SPA (WebFetch/curl only
-   get the shell) — have the user **Save Page As / print to PDF** (the rendered DOM has the
-   job rows), or paste the failed job names. GitHub's grouped status contexts are
-   **truncated** (`…libgfortr`) and collapse multiple flavors onto one name, so an all-green
-   base-platform list can hide flavor failures while the umbrella `buildkite/yggdrasil` is red.
-2. Find the **axis**: group failures by arch vs. flavor. Here it was 100% flavor (`mpiabi`).
-3. Read the error. `… conf/rules: No such file or directory` from `make` = the PETSc config
-   tree LaMEM expects (`${libdir}/petsc/double_real_Int32/`) isn't installed for that
-   variant ⇒ the dependency JLL doesn't provide it for that flavor.
-4. Confirm the gap in the dependency's recipe (`P/PETSc/build_tarballs.jl` special-cases
-   `*mpiabi*` and builds "without MPI") and confirm parity with the shipped JLL's
-   `Artifacts.toml`, then **filter** the flavor.
+### Diagnosing a CI failure (workflow that works)
+1. **Get the per-job pass/fail list.** Buildkite's build page is a JS SPA (WebFetch/curl get only
+   the shell) — Save Page As / print-to-PDF the rendered DOM, or read `.../builds/<N>.json`
+   `.statistics` for counts. GitHub's grouped status contexts are **truncated** and collapse
+   multiple flavors onto one name, so an all-green base-platform list can hide flavor failures
+   while the umbrella `buildkite/yggdrasil` is red.
+2. **Find the axis:** group failures by arch vs. flavor (e.g. "all mpiabi" vs "all aarch64").
+3. **Read the real error** in the failing job log: grep for `error:` / `ld:` / `#error`, not the
+   warning noise. Common signatures and fixes:
+   - `make: … conf/rules: No such file or directory` → the dependency didn't ship that flavor's
+     PETSc config tree at the resolved version → bump the dependency compat (pre-flight #2).
+   - fast (~1–2 min) resolution failure across a flavor → MPI compat floor mismatch (pre-flight #1).
+   - `#error "...different Open MPI mpi.h version"` → pin OpenMPI to the exact version the
+     dependency was built with (pre-flight #3).
+   - `ld: cannot find -lscalapack32` (Windows) → add the missing JLL as a Windows-only dependency.
 
-### Verify a platform-list change locally WITHOUT a full compile
+### Verify a platform-list / compat change locally WITHOUT a full compile
 `--meta-json` resolves the platform matrix + dependencies but does not build, so it needs no
 toolchain shards and finishes in seconds:
-```
-mkdir -p /tmp/bbenv && julia --project=/tmp/bbenv -e 'using Pkg; Pkg.add("BinaryBuilder")'
+```bash
 cd Yggdrasil/L/LaMEM
-julia --project=/tmp/bbenv build_tarballs.jl --meta-json=/tmp/lamem.json
+julia --project=/tmp/bbenv build_tarballs.jl --meta-json=/tmp/out.json
 ```
-Then parse `/tmp/lamem.json` → `d["platforms"]` is the build matrix. Count flavors with
-`grep -oiE 'mpi\+[a-z]+'` or in Python; a filtered-out flavor must be absent there (it may
-still appear inside a `dependencies[].platforms` list — that's the inert dep entry, fine).
+Then parse `/tmp/out.json` → `d["platforms"]` is the build matrix; count flavors with
+`grep -oiE 'mpi\+[a-z]+'` or in Python. A filtered-out flavor must be absent there (it may still
+appear inside a `dependencies[].platforms` list — that's the inert dep entry, fine). Also confirm
+each dependency's `compat` string is what you intended.
 
 ---
 
-## Useful facts / reference
+## After merge — bump the high-level wrapper
 
-- LaMEM release tags → commits:
-  - `v2.2.1` → `88f7ba72cadae8549690abf1018b31490750a589` (2026-04-08) ← target
-  - `v2.2.0` → tag `f613b9a3b2b3f213503f4af00abf5ea4d630f3f1` (recipe pinned a *different*
-    commit `0f6a5a82…`)
-  - `v3.0.0` → `e506616926052f80d1a6c6b2307646d68c6990d6` (deferred)
-- **2.2.0 → 2.2.1 diff: build system UNTOUCHED.** 104 commits / 71 files, all in
-  `src/*.cpp/.h`, `test/...`, `input_models/...`, docs/meta. `src/Makefile` &
-  `src/Makefile.in` unchanged; no PETSc/MPI version bump needed. ⇒ recipe change is
-  just **version + commit hash**; script/platforms/deps stay identical.
-- Issue: `JuliaGeodynamics/LaMEM.jl#106`. boriskaus: edit the buildscript in
-  `JuliaPackaging/Yggdrasil/tree/master/L/LaMEM`, test locally first
-  (`https://binarybuilder.org/`), then PR. Build 2.2.1 before 3.0.0.
-- LaMEM.jl bump (after registration): `Project.toml` `[compat] LaMEM_jll = "2.2.0"` →
-  `"2.2.0, 2.2.1"` (or `"2.2"`), bump LaMEM.jl version (e.g. 0.4.15 → 0.4.16).
+Once the JLL is registered in General:
+- `JuliaGeodynamics/LaMEM.jl/Project.toml`: widen `[compat] <Pkg>_jll` to include the new version
+  (e.g. `"2.2.0"` → `"2.2.0, 2.2.1"` or `"2.2"`); bump the wrapper's own `version`. Open a PR and
+  register via the registrator bot.
 
-## Environment (this machine)
-- macOS x86_64 (Darwin 25.3, Intel) — correct BinaryBuilder host. **Do NOT use the
-  Nvidia Jetson AGX** (aarch64 — wrong host arch).
-- Tools: `gh 2.86.0`, `julia 1.12.5`, `docker 27.5.0`, `git 2.24.3`. Free disk ~43 GB.
-- GitHub user: `wenrongcao` (gh authed, scopes incl. `repo`+`workflow`) → fork =
-  `wenrongcao/Yggdrasil`.
-- Working dir `/Users/wenrongcao/Desktop/LaMEM_binary` (empty, not a git repo).
-
----
-
-## Progress log
-- **2026-06-14** — Research + planning complete. Confirmed relationships, v2.2.1 commit,
-  unchanged build system, host = x86_64 Mac. Plan approved. This skill doc created.
-- **2026-06-14** — Step 1 ✅ Forked → `wenrongcao/Yggdrasil`; shallow clone (37 MB) at
-  `~/Desktop/LaMEM_binary/Yggdrasil`; branch `lamem-2.2.1`; `upstream` remote added.
-- **2026-06-14** — Step 2 ✅ Edited `L/LaMEM/build_tarballs.jl`: `version` v2.2.0→v2.2.1,
-  GitSource commit `0f6a5a82…`→`88f7ba72cadae8549690abf1018b31490750a589`. Diff = 2 lines.
-- **2026-06-14** — Step 3 setup: BinaryBuilder installed OK in `bb-env/` (Julia 1.12, no
-  compat issue). ⚠️ BLOCKER: Docker is the Homebrew **CLI-only** formula (v29.5.3), **no
-  engine/daemon** (no Docker.app, no Colima). macOS BinaryBuilder needs a running Docker
-  daemon → must install Colima or Docker Desktop, OR skip local build (PR-only). Awaiting
-  user decision.
-- **2026-06-14** — Docker resolved: installed **Colima** (`brew install colima`), started
-  `colima start --cpu 4 --memory 8 --disk 50`. Docker daemon RUNNING, context `colima`,
-  native `linux/amd64`. Step 3 build LAUNCHED in background (PID 7903):
-  `julia --project=bb-env build_tarballs.jl x86_64-linux-gnu-libgfortran5-mpi+mpich --verbose`
-  → log `~/Desktop/LaMEM_binary/build.log` (Julia block-buffers, shows 0 bytes until flush).
-  Waiter watching PID; tarball will land in `Yggdrasil/L/LaMEM/products/`.
-  NOTE: BinaryBuilder env = `bb-env/`; Yggdrasil clone has `origin`=fork, `upstream`=JuliaPackaging.
-
-- **2026-06-14** — Step 3 build #1 FAILED during LaMEM compile:
-  `/workspace/destdir/bin/mpicxx: line 333: c++: command not found` → `make Error 127`.
-  Cause: the LaMEM Makefile calls `mpicxx` (MPICH_jll wrapper in destdir/bin); that wrapper
-  execs a backend compiler named `c++`, which isn't on PATH in the BB sandbox. Recipe
-  exports `MPITRAMPOLINE_{CC,CXX,FC}` (fixes mpitrampoline wrappers) but nothing for MPICH.
-  ⚠️ Makefile is UNCHANGED 2.2.0→2.2.1, so this is NOT caused by our bump — it's a toolchain
-  issue (likely local BB/MPICH version drift vs. what CI used for 2.2.0). Trial fix: export
-  `MPICH_{CC,CXX,FC}=${CC,CXX,FC}`. Diagnostic+trial rebuild launched (caches warm → fast).
-  Clean recipe backed up at `~/Desktop/LaMEM_binary/build_tarballs.clean.jl`.
-
-- **2026-06-14** — Build #2 (trial `MPICH_*` export) FAILED same way — it was a no-op
-  because BB sets `CXX=c++` (a bare name, not a path), so `MPICH_CXX=$CXX` = `c++` again.
-  Diagnostics revealed: PATH has `/opt/bin/<triplet>-mpi+mpich` (MPI wrappers only) but NOT
-  the base compiler dir; `which cc c++ gcc g++` → nothing. So base compilers `cc`/`c++` are
-  off-PATH in the local sandbox. BinaryBuilder = **v0.6.6**. Almost certainly a local
-  **DockerRunner (macOS/Colima)** vs CI's native-Linux UserNSRunner difference — a real
-  `c++`-off-PATH regression would break ALL Yggdrasil MPI builds, which it doesn't.
-- **2026-06-14** — Build #3 (trial: `find /opt/bin -name c++`, prepend its dir to PATH) —
-  to confirm root cause + get a green local build as evidence. [result pending]
-  Workaround stays OUT of the PR (2.2.0 didn't need it; CI doesn't need it).
-
-- **2026-06-14** — Root cause confirmed: base toolchain dir `/opt/bin/...cxx11...` was
-  ABSENT in the sandbox (only `/workspace/destdir/bin` MPI wrappers present). BB delivers
-  the GCC/Clang toolchain by bind-mounting host `~/.julia/artifacts` into the container at
-  `/opt`; under **Colima default (QEMU + sshfs/9p) that mount didn't propagate** → `/opt`
-  empty → `c++ not found`. Recipe is NOT at fault.
-  FIX TRIED: recreated Colima with Apple Virtualization.Framework + virtiofs:
-  `colima delete -f && colima start --vm-type vz --mount-type virtiofs --cpu 4 --memory 8 --disk 50`
-  (macOS 26.3.1 supports VZ/virtiofs). Re-ran build #4 with the CLEAN recipe.
-- **2026-06-14** — Build #4 (VZ/virtiofs) FAILED IDENTICALLY (`c++: command not found`).
-  ⇒ Mount-type theory DISPROVEN. ALL base compilers (`cc/c++/gcc/g++`) absent from PATH,
-  so BB v0.6.6 isn't provisioning the compiler-wrapper dir for the MPI platform in the local
-  DockerRunner. Still a LOCAL issue (2.2.0 built on CI w/ identical recipe; "no compilers"
-  would break all Yggdrasil pkgs). Remaining green-local options: (a) Docker Desktop (BB's
-  tested macOS backend), (b) pin BB to the version Yggdrasil CI uses. Else: proceed to PR
-  (validation already strong: source+PETSc+MPI+Makefile+compiler-invocation all confirmed).
-
-- **2026-06-14** — Decision: switch to **Docker Desktop** (BB's recommended macOS backend;
-  0.6.6 confirmed latest, so not a version issue). `brew install --cask docker-desktop`
-  needs sudo (root-owned /usr/local) → must be run by USER interactively in their Terminal:
-  `brew install --cask docker-desktop --force`, then `open -a Docker` (accept license),
-  wait for daemon. Leftover symlinks `/usr/local/bin/docker-credential-*` → another Mac's
-  Docker Desktop existed before (context `desktop-linux` present). AWAITING user to install.
-  After it's up: `docker context use desktop-linux`, `colima stop`, re-run build #5 (clean recipe).
-
-- **2026-06-14** — Docker Desktop 4.77 (Server 29.5.3) installed by user + running, context
-  `desktop-linux`. Stopped+deleted Colima (`colima delete -f`) to reclaim VM disk. Free disk
-  ~26 GB. Kept `~/.julia/artifacts` (toolchain shards) for reuse — will `Pkg.gc()` at the end.
-  Build #5 launched under Docker Desktop (clean recipe, same triplet).
-- **2026-06-14** — ✅✅ Build #5 SUCCEEDED (Docker Desktop). Full compile + link + audit
-  passed; all linked libs auto-mapped (libpetsc…3.22, libmpi, libgfortran.so.5, openblas…),
-  `LaMEMLib` dlopen path valid. Tarball produced:
-  `LaMEM.v2.2.1.x86_64-linux-gnu-libgfortran5-mpi+mpich.tar.gz` (1.16 MB) containing
-  `bin/LaMEM`, `lib/LaMEMLib.so`, `share/licenses/LaMEM/LICENSE`.
-  SHA256 129da5210d99492fbc9d1079c08287b72dfefdc563380d6ac067555dcc3f73aa.
-  ⇒ ROOT CAUSE CONFIRMED: Colima's Docker runner didn't provision BB compiler wrappers;
-  **Docker Desktop (BB's supported macOS backend) works**. 2.2.1 recipe validated end-to-end.
-- **2026-06-14** — ✅ PR OPENED: **JuliaPackaging/Yggdrasil#13961** "[LaMEM] Update to v2.2.1"
-  (1 file, +3/-3, mergeable). Commit `bb621b8` on fork branch `lamem-2.2.1` (no AI trailer,
-  per user). Now: wait for Yggdrasil CI (builds all ~50 platforms) + maintainer review/merge.
-  On merge → LaMEM_jll 2.2.1 auto-published to JuliaBinaryWrappers + registered in General.
-  THEN Step 5: bump LaMEM.jl `[compat] LaMEM_jll = "2.2.0"` → `"2.2.0, 2.2.1"` (or `"2.2"`)
-  + version 0.4.15→0.4.16, PR to JuliaGeodynamics/LaMEM.jl.
-  Cleanup pending: `julia -e 'using Pkg; Pkg.gc()'` to reclaim ~/.julia/artifacts shards
-  (deferred in case CI fails and a local rebuild is needed).
-- **2026-06-14** — PR CI `buildkite/yggdrasil` FAILED in 9s at `buildkite-pipeline-upload`.
-  ROOT CAUSE = fork-PR secret gate, NOT our recipe: `pipeline.yml` requires
-  `BUILDKITE_PLUGIN_CRYPTIC_BASE64_SIGNED_JOB_ID_SECRET` (`${VAR?}` → hard-fail if unset),
-  and Yggdrasil's cryptic-buildkite-plugin doesn't inject secrets into fork PRs. Proven NOT
-  our fault: local `--meta-json` works (LaMEM v2.2.1, 32 platforms; only a harmless
-  MPIPreferences→RuntimeDependency deprecation WARNING from shared mpi.jl) + local build green.
-  ⇒ Needs a JuliaPackaging maintainer to authorize/re-run CI. Nothing to fix on our side.
-  Action: ping Boris/maintainer on the PR or issue #106 to trigger CI.
-- **2026-06-14** — Confirmed with user: yes, Yggdrasil CI for this fork PR must be started
-  **manually by a maintainer**; the external contributor cannot trigger it. Added a CI note
-  to `issue106_comment.md` asking Boris/a maintainer to kick off CI. Work on our side is
-  complete pending maintainer action; remaining is Step 5 (LaMEM.jl bump) after registration.
-  Status doc consolidated (added CURRENT STATUS + KEY LEARNINGS up top; fixed Resume to
-  Docker Desktop).
-
-- **2026-06-15/16** — Maintainer engagement + CI fix.
-  - @vchuravy: "Please rebase the PR"; @imciner2 force-pushed the rebase for us
-    (`bb621b8`→`335adc4`) via "allow edits from maintainers". The `.buildkite` churn the user
-    saw was only in the **force-push compare view** (everything `master` moved), not the PR's
-    own diff. CI then ran for real (#30183) — fork-secret gate cleared.
-  - #30183 FAILED **only on `mpi+mpiabi`** (9/9 fail; mpich 9, mpitrampoline 8, openmpi 5,
-    microsoftmpi 1 all pass). Got the per-job list from a user-saved PDF of the Buildkite
-    SPA (GitHub statuses were truncated/collapsed and misleadingly all-green).
-  - Root-caused to PETSc_jll's MPI-less mpiabi build (no `double_real_Int32`); confirmed
-    2.2.0 ships no mpiabi (parity). Synced local to `335adc4`, added the one-line `mpiabi`
-    filter, verified via `--meta-json` (23 platforms, 0 mpiabi), committed `b324829`, pushed
-    fast-forward. CI re-run **#30297** auto-started. Posted maintainer comment
-    (`pr13961_mpiabi_comment.md`). Awaiting green + merge.
-  - Mac cleanup done: removed Colima (`~/.colima`, brew `colima`+`lima`), `bb-env/`,
-    `build*.log`, `build_tarballs.clean.jl`. KEPT Yggdrasil clone, Docker Desktop, brew
-    `docker` (pre-dates project), and `~/.julia/artifacts` (11 GB; reclaim after PR merges).
-
-## Resume / how to re-run
-- **Docker backend: Docker Desktop** (NOT Colima — see Key learnings). Launch `open -a Docker`,
-  then `docker context use desktop-linux`; verify `docker info | grep "Server Version"`.
-  (Colima was installed then deleted; do not use it for BB.)
-- **BB env was deleted** — recreate a throwaway one: `mkdir -p /tmp/bbenv &&
-  julia --project=/tmp/bbenv -e 'using Pkg; Pkg.add("BinaryBuilder")'`.
-- Re-run build (one platform): from `Yggdrasil/L/LaMEM/`,
-  `julia --project=/tmp/bbenv build_tarballs.jl x86_64-linux-gnu-libgfortran5-mpi+mpich --verbose`
-- Verify the platform matrix only (fast, no compile): `--meta-json=/tmp/lamem.json` (see the
-  "MPI augmentation" section).
-- Check the PR/CI: `gh pr checks 13961 --repo JuliaPackaging/Yggdrasil`,
-  `gh pr view 13961 --repo JuliaPackaging/Yggdrasil`.
-- Reclaim disk when done: `julia -e 'using Pkg; Pkg.gc(collect_delay=Hour(0))'`.
-- Local paths: Yggdrasil clone `~/Desktop/LaMEM_binary/Yggdrasil` (branch `lamem-2.2.1` @
-  `b324829`, `origin`=fork, `upstream`=JuliaPackaging); progress log
-  `~/Desktop/LaMEM_binary/SESSION_PROGRESS.md`; Boris/issue-#106 draft `…/issue106_comment.md`;
-  mpiabi PR comment `…/pr13961_mpiabi_comment.md`.
-
-## Step 5 — LaMEM.jl bump (do ONLY after LaMEM_jll 2.2.1 is registered in General)
-- `JuliaGeodynamics/LaMEM.jl/Project.toml`: `[compat] LaMEM_jll = "2.2.0"` → `"2.2.0, 2.2.1"`
-  (or `"2.2"`); bump `version` 0.4.15 → 0.4.16. Open PR; register via the registrator bot.
+## Reference commands
+```bash
+gh pr checks <N>  --repo JuliaPackaging/Yggdrasil
+gh pr view   <N>  --repo JuliaPackaging/Yggdrasil
+curl -s https://buildkite.com/julialang/yggdrasil/builds/<N>.json | python3 -c \
+  'import json,sys; print(json.load(sys.stdin)["statistics"])'
+julia -e 'using Pkg; Pkg.gc()'   # reclaim toolchain artifacts when done
+```
